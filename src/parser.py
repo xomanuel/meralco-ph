@@ -22,6 +22,7 @@ from dateutil.relativedelta import relativedelta
 logger = logging.getLogger(__name__)
 
 PDF_BASE_URL = "https://meralcomain.s3.ap-southeast-1.amazonaws.com"
+MERALCO_DOCUMENTS_BASE_URL = "https://www.meralco.com.ph/uploads/documents"
 
 PDF_CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(__file__)), ".cache", "pdf"
@@ -67,10 +68,18 @@ class _ParsedMonth(TypedDict):
 
 
 def get_pdf_url(target_date: datetime) -> str:
-    """Generate the S3 URL for a month's residential bills PDF."""
+    """Generate the legacy S3 URL for a month's residential bills PDF."""
     month = f"{target_date.month:02d}"
     year = target_date.year
     return f"{PDF_BASE_URL}/{year}-{month}/{month}-{year}_residential_bills.pdf"
+
+
+def get_document_pdf_url(target_date: datetime) -> str:
+    """Generate the current Meralco-hosted residential bills PDF URL."""
+    return (
+        f"{MERALCO_DOCUMENTS_BASE_URL}/"
+        f"{target_date.month:02d}-{target_date.year}-Residential-Bills-1.pdf"
+    )
 
 
 NON_LIFELINE_MARKER = "For Non-Lifeline Customers"
@@ -301,7 +310,9 @@ def get_meralco_rates() -> MeralcoRatesResult:
         "source": None,
     }
 
-    current_url = get_pdf_url(now)
+    current_url = get_document_pdf_url(now)
+    current_bytes: bytes | None = None
+    current_parsed: _ParsedMonth | None = None
     current_bytes = download_pdf(current_url)
     current_parsed = _parse_single_month(current_bytes) if current_bytes else None
 
@@ -310,7 +321,9 @@ def get_meralco_rates() -> MeralcoRatesResult:
     if not current_parsed:
         logger.warning("Current month failed, trying previous month...")
         prev = now - relativedelta(months=1)
-        current_url = get_pdf_url(prev)
+        current_url = get_document_pdf_url(prev)
+        current_bytes = None
+        current_parsed = None
         current_bytes = download_pdf(current_url)
         current_parsed = _parse_single_month(current_bytes) if current_bytes else None
 
@@ -333,7 +346,9 @@ def get_meralco_rates() -> MeralcoRatesResult:
     else:
         prev_for_diff = now - relativedelta(months=1)
 
-    prev_url = get_pdf_url(prev_for_diff)
+    prev_url = get_document_pdf_url(prev_for_diff)
+    prev_bytes: bytes | None = None
+    prev_parsed: _ParsedMonth | None = None
     prev_bytes = download_pdf(prev_url)
     prev_parsed = _parse_single_month(prev_bytes) if prev_bytes else None
     prev_entries = prev_parsed["entries"] if prev_parsed else None
