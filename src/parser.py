@@ -1,11 +1,4 @@
-"""
-MERALCO API - Residential Bills PDF Parser
-
-Parses the monthly residential_bills PDF from MERALCO, which contains
-pre-computed per-kWh rates at 15 consumption levels (50, 70, 100, 200, ...,
-5000 kWh). These rates match MERALCO's published "typical household" figure
-1:1 with no VAT math or franchise tax estimation required.
-"""
+"""MERALCO API - Residential Bills PDF Parser."""
 
 import calendar
 import io
@@ -14,7 +7,9 @@ import os
 import re
 import urllib.request
 from datetime import datetime
+from html.parser import HTMLParser
 from typing import Literal, TypedDict
+from urllib.parse import unquote, urljoin
 
 import pdfplumber
 from dateutil.relativedelta import relativedelta
@@ -23,13 +18,15 @@ logger = logging.getLogger(__name__)
 
 PDF_BASE_URL = "https://meralcomain.s3.ap-southeast-1.amazonaws.com"
 MERALCO_DOCUMENTS_BASE_URL = "https://www.meralco.com.ph/uploads/documents"
+MERALCO_RATES_PAGE_URL = (
+    "https://www.meralco.com.ph/residential/rates-and-charges"
+)
 
 PDF_CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(__file__)), ".cache", "pdf"
 )
 
 PdfRow = list[str | None]
-
 Trend = Literal["up", "down", "stable"]
 
 
@@ -67,19 +64,111 @@ class _ParsedMonth(TypedDict):
     billing_date: str | None
 
 
+class _PdfLinkParser(HTMLParser):
+    """Collect links and their visible text from an HTML page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if tag.lower() != "a":
+            return
+
+        href = dict(attrs).get("href")
+        if href:
+            self._href = href
+            self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._href is not None:
+            self.links.append((self._href, " ".join(self._text)))
+            self._href = None
+            self._text = []
+
+
 def get_pdf_url(target_date: datetime) -> str:
-    """Generate the legacy S3 URL for a month's residential bills PDF."""
+    """Generate the legacy S3 URL."""
     month = f"{target_date.month:02d}"
     year = target_date.year
-    return f"{PDF_BASE_URL}/{year}-{month}/{month}-{year}_residential_bills.pdf"
+    return (
+        f"{PDF_BASE_URL}/{year}-{month}/"
+        f"{month}-{year}_residential_bills.pdf"
+    )
 
 
 def get_document_pdf_url(target_date: datetime) -> str:
-    """Generate the current Meralco-hosted residential bills PDF URL."""
+    """Generate the current Meralco document URL."""
     return (
         f"{MERALCO_DOCUMENTS_BASE_URL}/"
         f"{target_date.month:02d}-{target_date.year}-Residential-Bills-1.pdf"
     )
+
+
+def discover_residential_pdf_url(target_date: datetime) -> str | None:
+    """Find the newest Residential Bills PDF for the requested month."""
+    try:
+        with urllib.request.urlopen(
+            MERALCO_RATES_PAGE_URL, timeout=30
+        ) as response:
+            html = response.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.warning("Failed to read Meralco rates page: %s", exc)
+        return None
+
+    parser = _PdfLinkParser()
+    parser.feed(html)
+
+    target_month = (target_date.year, target_date.month)
+    candidates: list[tuple[tuple[int, int], str]] = []
+
+    for href, text in parser.links:
+        label = unquote(f"{href} {text}").lower()
+
+        if ".pdf" not in label:
+            continue
+        if "residential" not in label or "bill" not in label:
+            continue
+
+        match = re.search(r"(0[1-9]|1[0-2])[-_/](20\d{2})", label)
+        if not match:
+            continue
+
+        month = int(match.group(1))
+        year = int(match.group(2))
+        document_month = (year, month)
+
+        if document_month <= target_month:
+            absolute_url = urljoin(MERALCO_RATES_PAGE_URL, href)
+            candidates.append((document_month, absolute_url))
+
+    if not candidates:
+        logger.warning(
+            "No Residential Bills PDF found on Meralco rates page"
+        )
+        return None
+
+    candidates.sort(reverse=True)
+    selected = candidates[0][1]
+    logger.info("Discovered Residential Bills PDF: %s", selected)
+    return selected
+
+
+def get_month_pdf_url(target_date: datetime) -> str:
+    """Use page discovery, then known URL patterns as fallbacks."""
+    discovered = discover_residential_pdf_url(target_date)
+    if discovered:
+        return discovered
+
+    return get_document_pdf_url(target_date)
 
 
 NON_LIFELINE_MARKER = "For Non-Lifeline Customers"
@@ -96,44 +185,41 @@ def _last_non_lifeline_start(rows: list[PdfRow]) -> int | None:
 
 
 def _parse_number(cell: str | None) -> float | None:
-    """Parse a PDF numeric cell, which may contain stray whitespace (e.g. '1 3.8161')."""
     try:
-        return float((cell or "").strip().replace(" ", "").replace(",", ""))
+        return float(
+            (cell or "").strip().replace(" ", "").replace(",", "")
+        )
     except ValueError:
         return None
 
 
 def parse_residential_bills(rows: list[PdfRow]) -> list[ParsedRate]:
-    """Extract per-kWh rates from the 'For Non-Lifeline Customers' rate section.
-
-    Finds the LAST occurrence of 'For Non-Lifeline Customers' and reads
-    numeric rows that follow until hitting a non-numeric first column.
-    The last column of each row is the final per-kWh rate, which may
-    contain stray whitespace (e.g. '1 3.8161') that must be stripped.
-    """
+    """Extract per-kWh rates from the residential bills table."""
     start = _last_non_lifeline_start(rows)
     if start is None:
         return []
 
     result: list[ParsedRate] = []
+
     for row in rows[start + 1 :]:
         if not row:
             continue
+
         first = (row[0] or "").strip()
         if not first.isdigit():
             break
+
         rate = _parse_number(row[-1])
         if rate is None:
             continue
+
         result.append({"kwh": int(first), "rate": rate})
+
     return result
 
 
 def parse_generation_charge(rows: list[PdfRow]) -> float | None:
-    """Extract the per-kWh Generation Charge from the 'For Non-Lifeline Customers'
-    rate section. The charge is identical at every consumption level, so the
-    first numeric row is used. The column is located via the table header.
-    """
+    """Extract the generation charge from the table."""
     start = _last_non_lifeline_start(rows)
     if start is None:
         return None
@@ -143,10 +229,12 @@ def parse_generation_charge(rows: list[PdfRow]) -> float | None:
             i
             for row in rows
             for i, cell in enumerate(row)
-            if " ".join((cell or "").split()).lower() == GENERATION_CHARGE_HEADER
+            if " ".join((cell or "").split()).lower()
+            == GENERATION_CHARGE_HEADER
         ),
         None,
     )
+
     if column is None:
         return None
 
@@ -154,47 +242,57 @@ def parse_generation_charge(rows: list[PdfRow]) -> float | None:
         (
             _parse_number(row[column])
             for row in rows[start + 1 :]
-            if len(row) > column and (row[0] or "").strip().isdigit()
+            if len(row) > column
+            and (row[0] or "").strip().isdigit()
         ),
         None,
     )
 
 
 def compute_rate_changes(
-    current_entries: list[ParsedRate], previous_entries: list[ParsedRate] | None
+    current_entries: list[ParsedRate],
+    previous_entries: list[ParsedRate] | None,
 ) -> list[RateEntry]:
-    """Add rate_change, rate_change_percent, and trend to each entry by
-    comparing with the previous month's rate at the same kWh level.
-    """
-    prev_map = {e["kwh"]: e["rate"] for e in (previous_entries or [])}
+    """Add changes and trend compared with the previous month."""
+    previous_map = {
+        entry["kwh"]: entry["rate"]
+        for entry in (previous_entries or [])
+    }
+
     result: list[RateEntry] = []
+
     for entry in current_entries:
-        prev_rate = prev_map.get(entry["kwh"])
-        change: float | None
-        pct: float | None
-        trend: Trend | None
-        if prev_rate is not None:
-            change = round(entry["rate"] - prev_rate, 4)
-            pct = round((change / prev_rate) * 100, 2) if prev_rate else None
+        previous_rate = previous_map.get(entry["kwh"])
+
+        if previous_rate is None:
+            change = None
+            percent = None
+            trend = None
+        else:
+            change = round(entry["rate"] - previous_rate, 4)
+            percent = (
+                round((change / previous_rate) * 100, 2)
+                if previous_rate
+                else None
+            )
+
             if change > 0:
                 trend = "up"
             elif change < 0:
                 trend = "down"
             else:
                 trend = "stable"
-        else:
-            change = None
-            pct = None
-            trend = None
+
         result.append(
             {
                 "kwh": entry["kwh"],
                 "rate": entry["rate"],
                 "rate_change": change,
-                "rate_change_percent": pct,
+                "rate_change_percent": percent,
                 "trend": trend,
             }
         )
+
     return result
 
 
@@ -204,33 +302,39 @@ def _get_cache_path(url: str) -> str:
 
 
 def download_pdf(url: str) -> bytes | None:
-    """Download PDF from URL with disk caching. Returns bytes or None on failure."""
+    """Download a PDF with disk caching."""
     cache_path = _get_cache_path(url)
 
     if os.path.exists(cache_path):
         logger.info("Using cached PDF: %s", cache_path)
-        with open(cache_path, "rb") as f:
-            return f.read()
+        with open(cache_path, "rb") as file:
+            return file.read()
 
     try:
         logger.info("Downloading PDF: %s", url)
         os.makedirs(PDF_CACHE_DIR, exist_ok=True)
+
         with urllib.request.urlopen(url, timeout=30) as response:
-            pdf_bytes: bytes = response.read()
-        with open(cache_path, "wb") as f:
-            f.write(pdf_bytes)
+            pdf_bytes = response.read()
+
+        with open(cache_path, "wb") as file:
+            file.write(pdf_bytes)
+
         return pdf_bytes
-    except Exception as e:
-        logger.error("Failed to download PDF from %s: %s", url, e)
+
+    except Exception as exc:
+        logger.error("Failed to download PDF from %s: %s", url, exc)
         return None
 
 
 def _cleanup_old_pdfs(keep_urls: list[str]) -> None:
-    """Remove cached PDFs that are not in the keep list."""
     if not os.path.exists(PDF_CACHE_DIR):
         return
 
-    keep_filenames = {url.rsplit("/", 1)[-1] for url in keep_urls}
+    keep_filenames = {
+        url.rsplit("/", 1)[-1]
+        for url in keep_urls
+    }
 
     for filename in os.listdir(PDF_CACHE_DIR):
         if filename.endswith(".pdf") and filename not in keep_filenames:
@@ -239,98 +343,122 @@ def _cleanup_old_pdfs(keep_urls: list[str]) -> None:
             os.remove(filepath)
 
 
-_MONTH_INDEX = {name.lower(): i for i, name in enumerate(calendar.month_name) if name}
+_MONTH_INDEX = {
+    name.lower(): index
+    for index, name in enumerate(calendar.month_name)
+    if name
+}
 
 MONTH_REGEX = re.compile(
-    "(" + "|".join(name for name in calendar.month_name if name) + r")\s+(\d{4})",
+    "(" + "|".join(
+        name for name in calendar.month_name if name
+    ) + r")\s+(\d{4})",
     re.IGNORECASE,
 )
 
 
 def _format_billing_date(match: re.Match[str]) -> str:
-    """Convert a MONTH_REGEX match to a MM/YYYY string."""
     month = _MONTH_INDEX[match.group(1).lower()]
     year = int(match.group(2))
     return f"{month:02d}/{year}"
 
 
 def _extract_billing_date(rows: list[PdfRow]) -> str | None:
-    """Extract billing date as MM/YYYY from the PDF rows.
-
-    The residential_bills PDF header contains the month name and year,
-    e.g. 'RESIDENTIAL BILLS AT TYPICAL CONSUMPTION LEVELS' / 'April 2026'.
-    """
     for row in rows:
         if not row:
             continue
+
         for cell in row:
             if not cell:
                 continue
+
             match = MONTH_REGEX.search(str(cell))
             if match:
                 return _format_billing_date(match)
+
     return None
 
 
 def _parse_single_month(pdf_bytes: bytes) -> _ParsedMonth | None:
-    """Parse a single month's residential_bills PDF, returning entries and billing date."""
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             if not pdf.pages:
                 return None
+
             tables = pdf.pages[0].extract_tables()
             if not tables:
                 return None
-            rows: list[PdfRow] = [row for table in tables for row in table]
+
+            rows: list[PdfRow] = [
+                row
+                for table in tables
+                for row in table
+            ]
+
             entries = parse_residential_bills(rows)
             if not entries:
                 return None
+
             billing_date = _extract_billing_date(rows)
+
             if not billing_date:
-                # Fallback: try the raw page text
                 page_text = pdf.pages[0].extract_text() or ""
                 match = MONTH_REGEX.search(page_text)
+
                 if match:
                     billing_date = _format_billing_date(match)
+
             return {
                 "entries": entries,
                 "generation_charge": parse_generation_charge(rows),
                 "billing_date": billing_date,
             }
-    except Exception as e:
-        logger.error("Error parsing PDF: %s", e)
+
+    except Exception as exc:
+        logger.error("Error parsing PDF: %s", exc)
         return None
 
 
 def get_meralco_rates() -> MeralcoRatesResult:
-    """Main entry point: fetch current and previous month PDFs, compute rate changes."""
+    """Fetch current and previous month rates."""
     now = datetime.now()
+
     meta: MeralcoRatesMeta = {
         "timestamp": now.isoformat(),
         "source": None,
     }
 
-    current_url = get_document_pdf_url(now)
-    current_bytes: bytes | None = None
-    current_parsed: _ParsedMonth | None = None
+    current_url = get_month_pdf_url(now)
     current_bytes = download_pdf(current_url)
-    current_parsed = _parse_single_month(current_bytes) if current_bytes else None
+    current_parsed = (
+        _parse_single_month(current_bytes)
+        if current_bytes
+        else None
+    )
 
     warning: str | None = None
 
     if not current_parsed:
-        logger.warning("Current month failed, trying previous month...")
-        prev = now - relativedelta(months=1)
-        current_url = get_document_pdf_url(prev)
-        current_bytes = None
-        current_parsed = None
+        logger.warning(
+            "Current month failed, trying previous month..."
+        )
+
+        previous_month = now - relativedelta(months=1)
+        current_url = get_month_pdf_url(previous_month)
         current_bytes = download_pdf(current_url)
-        current_parsed = _parse_single_month(current_bytes) if current_bytes else None
+        current_parsed = (
+            _parse_single_month(current_bytes)
+            if current_bytes
+            else None
+        )
 
         if not current_parsed:
             return {
                 "success": False,
-                "error": "Could not find rate information for current or previous month",
+                "error": (
+                    "Could not find rate information for "
+                    "current or previous month"
+                ),
                 "warning": None,
                 "date": None,
                 "generation_charge": None,
@@ -340,24 +468,36 @@ def get_meralco_rates() -> MeralcoRatesResult:
 
         warning = (
             f"{now.strftime('%B %Y')} rates not yet available. "
-            f"Using {prev.strftime('%B %Y')} rates instead."
+            f"Using {previous_month.strftime('%B %Y')} rates instead."
         )
-        prev_for_diff = prev - relativedelta(months=1)
+
+        previous_for_diff = previous_month - relativedelta(months=1)
+
     else:
-        prev_for_diff = now - relativedelta(months=1)
+        previous_for_diff = now - relativedelta(months=1)
 
-    prev_url = get_document_pdf_url(prev_for_diff)
-    prev_bytes: bytes | None = None
-    prev_parsed: _ParsedMonth | None = None
-    prev_bytes = download_pdf(prev_url)
-    prev_parsed = _parse_single_month(prev_bytes) if prev_bytes else None
-    prev_entries = prev_parsed["entries"] if prev_parsed else None
+    previous_url = get_month_pdf_url(previous_for_diff)
+    previous_bytes = download_pdf(previous_url)
+    previous_parsed = (
+        _parse_single_month(previous_bytes)
+        if previous_bytes
+        else None
+    )
 
-    entries_with_changes = compute_rate_changes(current_parsed["entries"], prev_entries)
+    previous_entries = (
+        previous_parsed["entries"]
+        if previous_parsed
+        else None
+    )
+
+    entries_with_changes = compute_rate_changes(
+        current_parsed["entries"],
+        previous_entries,
+    )
 
     meta["source"] = current_url
 
-    _cleanup_old_pdfs([current_url, prev_url])
+    _cleanup_old_pdfs([current_url, previous_url])
 
     return {
         "success": True,
@@ -371,7 +511,6 @@ def get_meralco_rates() -> MeralcoRatesResult:
 
 
 def main() -> None:
-    """Main entry point for running the parser standalone."""
     import json
 
     logging.basicConfig(
@@ -379,6 +518,7 @@ def main() -> None:
         format="%(asctime)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+
     logger.info("Fetching MERALCO electricity rates...")
     rates = get_meralco_rates()
     print(json.dumps(rates, indent=2, default=str))
