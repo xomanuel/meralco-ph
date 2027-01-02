@@ -134,8 +134,13 @@ def get_regulatory_pdf_url(target_date: datetime) -> str:
     )
 
 
-def discover_residential_pdf_url(target_date: datetime) -> str | None:
-    """Find the newest Residential Bills PDF for the requested month."""
+def discover_residential_pdf_urls(target_date: datetime) -> list[str]:
+    """Find Residential Bills PDFs for the requested month, newest first.
+
+    Handles both the named-file layout (``MM-YYYY-Residential-Bills*.pdf``)
+    and the hash-named ``source-delta`` layout, where the month is only
+    visible in the link text.
+    """
     try:
         with urllib.request.urlopen(
             MERALCO_RATES_PAGE_URL, timeout=30
@@ -143,7 +148,7 @@ def discover_residential_pdf_url(target_date: datetime) -> str | None:
             html = response.read().decode("utf-8", errors="replace")
     except Exception as exc:
         logger.warning("Failed to read Meralco rates page: %s", exc)
-        return None
+        return []
 
     parser = _PdfLinkParser()
     parser.feed(html)
@@ -156,6 +161,20 @@ def discover_residential_pdf_url(target_date: datetime) -> str | None:
 
         if ".pdf" not in label:
             continue
+
+        # Hash-named source-delta uploads: month is in the path, not the
+        # filename. The download/parse loop filters out non-bills PDFs.
+        if "source-delta" in label:
+            date_match = re.search(r"(20\d{2})-(0[1-9]|1[0-2])-\d{2}", label)
+            if not date_match:
+                continue
+            year = int(date_match.group(1))
+            month = int(date_match.group(2))
+            if (year, month) <= target_month:
+                absolute_url = urljoin(MERALCO_RATES_PAGE_URL, href)
+                candidates.append(((year, month), absolute_url))
+            continue
+
         if "residential" not in label or "bill" not in label:
             continue
 
@@ -175,21 +194,23 @@ def discover_residential_pdf_url(target_date: datetime) -> str | None:
         logger.warning(
             "No Residential Bills PDF found on Meralco rates page"
         )
-        return None
+        return []
 
     candidates.sort(reverse=True)
-    selected = candidates[0][1]
-    logger.info("Discovered Residential Bills PDF: %s", selected)
+    selected = [url for _, url in candidates]
+    logger.info("Discovered Residential Bills PDFs: %s", selected)
     return selected
+
+
+def discover_residential_pdf_url(target_date: datetime) -> str | None:
+    """Newest Residential Bills PDF for the requested month."""
+    urls = discover_residential_pdf_urls(target_date)
+    return urls[0] if urls else None
 
 
 def get_month_pdf_urls(target_date: datetime) -> list[str]:
     """Candidate PDF URLs for a month, in preference order."""
-    urls: list[str] = []
-
-    discovered = discover_residential_pdf_url(target_date)
-    if discovered:
-        urls.append(discovered)
+    urls: list[str] = list(discover_residential_pdf_urls(target_date))
 
     urls.append(get_document_pdf_url(target_date))
     urls.append(get_regulatory_pdf_url(target_date))
