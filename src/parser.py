@@ -125,6 +125,15 @@ def get_document_pdf_url(target_date: datetime) -> str:
     )
 
 
+def get_regulatory_pdf_url(target_date: datetime) -> str:
+    """Generate the regulatory rates folder URL (new site layout)."""
+    return (
+        f"{MERALCO_DOCUMENTS_BASE_URL}/regulatory/rates/"
+        f"{target_date.year}-{target_date.month:02d}/"
+        f"{target_date.month:02d}-{target_date.year}-residential-bills.pdf"
+    )
+
+
 def discover_residential_pdf_url(target_date: datetime) -> str | None:
     """Find the newest Residential Bills PDF for the requested month."""
     try:
@@ -183,6 +192,7 @@ def get_month_pdf_urls(target_date: datetime) -> list[str]:
         urls.append(discovered)
 
     urls.append(get_document_pdf_url(target_date))
+    urls.append(get_regulatory_pdf_url(target_date))
     urls.append(get_pdf_url(target_date))
 
     return urls

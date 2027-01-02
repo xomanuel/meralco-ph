@@ -18,6 +18,7 @@ from src.parser import (
     get_historical_rates,
     get_meralco_rates,
     get_pdf_url,
+    get_regulatory_pdf_url,
     parse_generation_charge,
     parse_residential_bills,
 )
@@ -75,6 +76,14 @@ def test_get_pdf_url_february_2026() -> None:
     assert (
         get_pdf_url(dt)
         == "https://meralcomain.s3.ap-southeast-1.amazonaws.com/2026-02/02-2026_residential_bills.pdf"
+    )
+
+
+def test_get_regulatory_pdf_url() -> None:
+    dt = datetime(2026, 9, 15)
+    assert (
+        get_regulatory_pdf_url(dt)
+        == "https://www.meralco.com.ph/uploads/documents/regulatory/rates/2026-09/09-2026-residential-bills.pdf"
     )
 
 
