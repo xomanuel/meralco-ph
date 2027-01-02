@@ -174,6 +174,20 @@ def discover_residential_pdf_url(target_date: datetime) -> str | None:
     return selected
 
 
+def get_month_pdf_urls(target_date: datetime) -> list[str]:
+    """Candidate PDF URLs for a month, in preference order."""
+    urls: list[str] = []
+
+    discovered = discover_residential_pdf_url(target_date)
+    if discovered:
+        urls.append(discovered)
+
+    urls.append(get_document_pdf_url(target_date))
+    urls.append(get_pdf_url(target_date))
+
+    return urls
+
+
 def get_month_pdf_url(target_date: datetime) -> str:
     """Use page discovery, then known URL patterns as fallbacks."""
     discovered = discover_residential_pdf_url(target_date)
@@ -326,7 +340,10 @@ def download_pdf(url: str) -> bytes | None:
         logger.info("Downloading PDF: %s", url)
         os.makedirs(PDF_CACHE_DIR, exist_ok=True)
 
-        with urllib.request.urlopen(url, timeout=30) as response:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0 (meralco-ph)"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
             pdf_bytes = response.read()
 
         with open(cache_path, "wb") as file:
@@ -542,30 +559,39 @@ def get_historical_rates(months: int = 12) -> HistoricalRatesResult:
 
     for offset in range(months):
         target = now - relativedelta(months=offset)
-        url = get_month_pdf_url(target)
-        pdf_bytes = download_pdf(url)
+        parsed_month: _ParsedMonth | None = None
+        used_url: str | None = None
 
-        if not pdf_bytes:
+        for url in get_month_pdf_urls(target):
+            pdf_bytes = download_pdf(url)
+            if not pdf_bytes:
+                continue
+
+            parsed = _parse_single_month(pdf_bytes)
+            if parsed:
+                parsed_month = parsed
+                used_url = url
+                break
+
+            logger.warning(
+                "Failed to parse PDF for %s at %s",
+                target.strftime("%Y-%m"),
+                url,
+            )
+
+        if not parsed_month:
             logger.warning(
                 "No PDF available for %s, skipping",
                 target.strftime("%Y-%m"),
             )
             continue
 
-        parsed = _parse_single_month(pdf_bytes)
-        if not parsed:
-            logger.warning(
-                "Failed to parse PDF for %s, skipping",
-                target.strftime("%Y-%m"),
-            )
-            continue
-
-        fetched_urls.append(url)
+        fetched_urls.append(used_url or "")
         history.append(
             {
-                "date": parsed["billing_date"],
-                "generation_charge": parsed["generation_charge"],
-                "data": parsed["entries"],
+                "date": parsed_month["billing_date"],
+                "generation_charge": parsed_month["generation_charge"],
+                "data": parsed_month["entries"],
             }
         )
 

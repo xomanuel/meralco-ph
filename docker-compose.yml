@@ -1,10 +1,11 @@
 services:
-  meralco-ph:
-    build: .
-    container_name: meralco-ph
+  meralco-api:
+    image: ghcr.io/xomanuel/meralco-ph:2.2.0
     ports:
       - "5000:5000"
     restart: unless-stopped
-    environment:
-      - TZ=Asia/Manila
-      - PYTHONUNBUFFERED=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
