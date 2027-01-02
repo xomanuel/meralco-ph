@@ -1,6 +1,6 @@
 services:
   meralco-api:
-    image: ghcr.io/xomanuel/meralco-ph:2.2.1
+    image: ghcr.io/xomanuel/meralco-ph:2.2.2
     ports:
       - "5000:5000"
     restart: unless-stopped
