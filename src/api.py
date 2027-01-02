@@ -11,12 +11,18 @@ import threading
 from datetime import datetime
 from typing import TypedDict
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from flask.typing import ResponseReturnValue
 
 from . import __version__
-from .parser import MeralcoRatesMeta, MeralcoRatesResult, RateEntry, get_meralco_rates
+from .parser import (
+    MeralcoRatesMeta,
+    MeralcoRatesResult,
+    RateEntry,
+    get_historical_rates,
+    get_meralco_rates,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -179,6 +185,7 @@ def index() -> ResponseReturnValue:
                 "/rates": "Get all consumption-level rates",
                 "/rates/typical": "Get typical household (200 kWh) rate",
                 "/rates/<kwh>": "Get rate at a specific consumption level (e.g. /rates/100, /rates/500)",
+                "/rates/history": "Historical rates for the last N months (?months=12, max 24)",
                 "/health": "Health check",
             },
         }
@@ -263,6 +270,47 @@ def rates_by_kwh(kwh_slug: str) -> ResponseReturnValue:
         )
 
     return jsonify(_build_response(result, entry))
+
+
+MAX_HISTORY_MONTHS = 24
+DEFAULT_HISTORY_MONTHS = 12
+
+
+@app.route("/rates/history")
+def rates_history() -> ResponseReturnValue:
+    """Historical rates for the last N months (?months=1..24, default 12)."""
+    raw = request.args.get("months", default=str(DEFAULT_HISTORY_MONTHS))
+    try:
+        months = int(raw)
+    except ValueError:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": "months must be an integer between 1 and 24",
+                    "months": None,
+                }
+            ),
+            400,
+        )
+
+    if months < 1 or months > MAX_HISTORY_MONTHS:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": f"months must be between 1 and {MAX_HISTORY_MONTHS}",
+                    "months": None,
+                }
+            ),
+            400,
+        )
+
+    result = get_historical_rates(months)
+    if not result.get("success"):
+        return jsonify(result), 404
+
+    return jsonify(result)
 
 
 def main() -> None:

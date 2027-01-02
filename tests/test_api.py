@@ -170,6 +170,101 @@ def test_health(client: FlaskClient) -> None:
     assert data["status"] == "ok"
 
 
+def test_index_lists_history_endpoint(client: FlaskClient) -> None:
+    response = client.get("/")
+    data = json.loads(response.data)
+    assert "/rates/history" in data["endpoints"]
+
+
+@patch("src.api.get_historical_rates")
+def test_rates_history_returns_months(
+    mock_history: MagicMock, client: FlaskClient
+) -> None:
+    mock_history.return_value = {
+        "success": True,
+        "error": None,
+        "months": [
+            {
+                "date": "06/2026",
+                "generation_charge": 7.8607,
+                "data": [
+                    {
+                        "kwh": 200,
+                        "rate": 13.8161,
+                        "rate_change": 0.6427,
+                        "rate_change_percent": 4.88,
+                        "trend": "up",
+                    }
+                ],
+            },
+            {
+                "date": "05/2026",
+                "generation_charge": 7.2,
+                "data": [
+                    {
+                        "kwh": 200,
+                        "rate": 13.1734,
+                        "rate_change": None,
+                        "rate_change_percent": None,
+                        "trend": None,
+                    }
+                ],
+            },
+        ],
+    }
+
+    response = client.get("/rates/history")
+    assert response.status_code == 200
+    data = json.loads(response.data)
+    assert data["success"] is True
+    assert len(data["months"]) == 2
+    assert data["months"][0]["date"] == "06/2026"
+    mock_history.assert_called_once_with(12)
+
+
+@patch("src.api.get_historical_rates")
+def test_rates_history_months_param(
+    mock_history: MagicMock, client: FlaskClient
+) -> None:
+    mock_history.return_value = {
+        "success": True,
+        "error": None,
+        "months": [],
+    }
+
+    response = client.get("/rates/history?months=6")
+    assert response.status_code == 200
+    mock_history.assert_called_once_with(6)
+
+
+@patch("src.api.get_historical_rates")
+def test_rates_history_invalid_months(
+    mock_history: MagicMock, client: FlaskClient
+) -> None:
+    for query in ("?months=0", "?months=25", "?months=abc"):
+        response = client.get(f"/rates/history{query}")
+        assert response.status_code == 400
+        data = json.loads(response.data)
+        assert data["success"] is False
+    mock_history.assert_not_called()
+
+
+@patch("src.api.get_historical_rates")
+def test_rates_history_not_found(
+    mock_history: MagicMock, client: FlaskClient
+) -> None:
+    mock_history.return_value = {
+        "success": False,
+        "error": "No historical rate data available",
+        "months": None,
+    }
+
+    response = client.get("/rates/history")
+    assert response.status_code == 404
+    data = json.loads(response.data)
+    assert data["success"] is False
+
+
 @patch("src.api.datetime")
 @patch("src.api.get_meralco_rates")
 def test_rates_returns_all_levels(

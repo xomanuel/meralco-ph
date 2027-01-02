@@ -58,6 +58,18 @@ class MeralcoRatesResult(TypedDict):
     meta: MeralcoRatesMeta
 
 
+class HistoricalMonth(TypedDict):
+    date: str | None
+    generation_charge: float | None
+    data: list[RateEntry] | None
+
+
+class HistoricalRatesResult(TypedDict):
+    success: bool
+    error: str | None
+    months: list[HistoricalMonth] | None
+
+
 class _ParsedMonth(TypedDict):
     entries: list[ParsedRate]
     generation_charge: float | None
@@ -507,6 +519,77 @@ def get_meralco_rates() -> MeralcoRatesResult:
         "generation_charge": current_parsed["generation_charge"],
         "data": entries_with_changes,
         "meta": meta,
+    }
+
+
+def get_historical_rates(months: int = 12) -> HistoricalRatesResult:
+    """Fetch rates for the last `months` months (newest first).
+
+    Each month is parsed from its residential bills PDF. Months whose
+    PDF cannot be found or parsed are skipped. Rate changes are computed
+    against the previous month when available.
+    """
+    if months < 1:
+        return {
+            "success": False,
+            "error": "months must be >= 1",
+            "months": None,
+        }
+
+    now = datetime.now()
+    fetched_urls: list[str] = []
+    history: list[HistoricalMonth] = []
+
+    for offset in range(months):
+        target = now - relativedelta(months=offset)
+        url = get_month_pdf_url(target)
+        pdf_bytes = download_pdf(url)
+
+        if not pdf_bytes:
+            logger.warning(
+                "No PDF available for %s, skipping",
+                target.strftime("%Y-%m"),
+            )
+            continue
+
+        parsed = _parse_single_month(pdf_bytes)
+        if not parsed:
+            logger.warning(
+                "Failed to parse PDF for %s, skipping",
+                target.strftime("%Y-%m"),
+            )
+            continue
+
+        fetched_urls.append(url)
+        history.append(
+            {
+                "date": parsed["billing_date"],
+                "generation_charge": parsed["generation_charge"],
+                "data": parsed["entries"],
+            }
+        )
+
+    if not history:
+        return {
+            "success": False,
+            "error": "No historical rate data available",
+            "months": None,
+        }
+
+    # Compute month-over-month changes (newest month vs older month).
+    for index, month in enumerate(history):
+        previous = history[index + 1] if index + 1 < len(history) else None
+        month["data"] = compute_rate_changes(
+            month["data"] or [],
+            previous["data"] if previous else None,
+        )
+
+    _cleanup_old_pdfs(fetched_urls)
+
+    return {
+        "success": True,
+        "error": None,
+        "months": history,
     }
 
 

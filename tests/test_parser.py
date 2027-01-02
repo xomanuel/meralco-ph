@@ -15,6 +15,7 @@ from src.parser import (
     _extract_billing_date,
     compute_rate_changes,
     download_pdf,
+    get_historical_rates,
     get_meralco_rates,
     get_pdf_url,
     parse_generation_charge,
@@ -394,3 +395,85 @@ class TestGetMeralcoRates:
         assert result["success"] is False
         assert result["error"] is not None
         assert result["generation_charge"] is None
+
+
+# -------------------------------------------------------------------
+# get_historical_rates
+# -------------------------------------------------------------------
+
+
+class TestGetHistoricalRates:
+    @patch("src.parser.download_pdf")
+    def test_returns_multiple_months_newest_first(
+        self, mock_download: MagicMock
+    ) -> None:
+        with open(FIXTURE_BILLS_MAR, "rb") as f:
+            mar_bytes = f.read()
+        with open(FIXTURE_BILLS_FEB, "rb") as f:
+            feb_bytes = f.read()
+
+        def side_effect(url: str) -> bytes | None:
+            if "03-2026" in url:
+                return mar_bytes
+            if "02-2026" in url:
+                return feb_bytes
+            return None
+
+        mock_download.side_effect = side_effect
+
+        with patch("src.parser.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 3, 15)
+            result = get_historical_rates(3)
+
+        assert result["success"] is True
+        months = result["months"]
+        assert months is not None
+        assert len(months) == 2
+        assert months[0]["date"] == "03/2026"
+        assert months[1]["date"] == "02/2026"
+        assert months[0]["generation_charge"] == 7.8607
+
+        # Newest month has change vs previous month.
+        data = months[0]["data"]
+        assert data is not None
+        entry_200 = next(e for e in data if e["kwh"] == 200)
+        assert entry_200["rate_change"] == round(13.8161 - 13.1734, 4)
+        assert entry_200["trend"] == "up"
+
+        # Oldest month has no previous month to compare against.
+        oldest = months[1]["data"]
+        assert oldest is not None
+        assert all(e["rate_change"] is None for e in oldest)
+
+    @patch("src.parser.download_pdf")
+    def test_skips_missing_months(self, mock_download: MagicMock) -> None:
+        with open(FIXTURE_BILLS_FEB, "rb") as f:
+            feb_bytes = f.read()
+
+        def side_effect(url: str) -> bytes | None:
+            return feb_bytes if "02-2026" in url else None
+
+        mock_download.side_effect = side_effect
+
+        with patch("src.parser.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 3, 15)
+            result = get_historical_rates(3)
+
+        assert result["success"] is True
+        months = result["months"]
+        assert months is not None
+        assert len(months) == 1
+        assert months[0]["date"] == "02/2026"
+
+    @patch("src.parser.download_pdf")
+    def test_all_months_fail(self, mock_download: MagicMock) -> None:
+        mock_download.return_value = None
+        result = get_historical_rates(3)
+        assert result["success"] is False
+        assert result["error"] is not None
+        assert result["months"] is None
+
+    def test_invalid_months(self) -> None:
+        result = get_historical_rates(0)
+        assert result["success"] is False
+        assert result["error"] is not None
