@@ -408,6 +408,11 @@ _MONTH_INDEX = {
     for index, name in enumerate(calendar.month_name)
     if name
 }
+_MONTH_INDEX.update({
+    name[:3].lower(): index
+    for index, name in enumerate(calendar.month_name)
+    if name
+})
 
 MONTH_REGEX = re.compile(
     "(" + "|".join(
@@ -415,6 +420,20 @@ MONTH_REGEX = re.compile(
     ) + r")\s+(\d{4})",
     re.IGNORECASE,
 )
+
+# Short forms like "May-26", "Jun-26", "Mar 26" used in newer bill PDFs.
+SHORT_MONTH_REGEX = re.compile(
+    "(" + "|".join(
+        name[:3] for name in calendar.month_name if name
+    ) + r")[- ](\d{2})",
+    re.IGNORECASE,
+)
+
+
+def _format_short_billing_date(match: re.Match[str]) -> str:
+    month = _MONTH_INDEX[match.group(1).lower()]
+    year = 2000 + int(match.group(2))
+    return f"{month:02d}/{year}"
 
 
 def _format_billing_date(match: re.Match[str]) -> str:
@@ -435,6 +454,10 @@ def _extract_billing_date(rows: list[PdfRow]) -> str | None:
             match = MONTH_REGEX.search(str(cell))
             if match:
                 return _format_billing_date(match)
+
+            short = SHORT_MONTH_REGEX.search(str(cell))
+            if short:
+                return _format_short_billing_date(short)
 
     return None
 
@@ -467,6 +490,10 @@ def _parse_single_month(pdf_bytes: bytes) -> _ParsedMonth | None:
 
                 if match:
                     billing_date = _format_billing_date(match)
+                else:
+                    short = SHORT_MONTH_REGEX.search(page_text)
+                    if short:
+                        billing_date = _format_short_billing_date(short)
 
             return {
                 "entries": entries,
